@@ -153,6 +153,26 @@ class MessageModel {
     return updatedMessage;
   }
 
+  static async updateContent(
+    messageId: string,
+    content: unknown,
+  ): Promise<Message> {
+    const [updatedMessage] = await db
+      .update(schema.messagesTable)
+      .set({
+        content,
+        updatedAt: new Date(),
+      })
+      .where(eq(schema.messagesTable.id, messageId))
+      .returning();
+
+    if (!updatedMessage) {
+      throw new Error("Message not found");
+    }
+
+    return updatedMessage;
+  }
+
   static async deleteAfterMessage(
     conversationId: string,
     messageId: string,

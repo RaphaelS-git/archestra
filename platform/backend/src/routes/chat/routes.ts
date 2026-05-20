@@ -351,19 +351,82 @@ const chatRoutes: FastifyPluginAsyncZod = async (fastify) => {
             (modelLower.includes("image") ||
               modelLower.includes("native-audio-dialog"));
 
-          // Persist user's new messages immediately so they're visible on page reload.
-          // Without this, a reload during streaming shows no messages because
-          // onFinish hasn't fired yet. persistNewMessages is idempotent — it only
-          // saves messages beyond the existing count, so onFinish will only save
-          // the assistant response.
-          try {
-            await persistNewMessages(conversationId, messages, "earlyUserMsg");
-          } catch (error) {
-            logger.warn(
-              { error, conversationId },
-              "Failed to persist user messages early (will retry in onFinish)",
-            );
-          }
+	          // Persist user's new messages immediately so they're visible on page reload.
+	          // Without this, a reload during streaming shows no messages because
+	          // onFinish hasn't fired yet. persistNewMessages is idempotent — it only
+	          // saves messages beyond the existing count, so onFinish will only save
+	          // the assistant response.
+	          try {
+	            await persistNewMessages(conversationId, messages, "earlyUserMsg");
+	          } catch (error) {
+	            logger.warn(
+	              { error, conversationId },
+	              "Failed to persist user messages early (will retry in onFinish)",
+	            );
+	          }
+
+	          // Create an assistant "streaming placeholder" message in the DB so that
+	          // reloads mid-stream can still show the in-progress assistant response.
+	          // This placeholder is later updated in onFinish with the final assistant
+	          // message payload (including the AI SDK message id).
+	          let assistantPlaceholderDbId: string | null = null;
+	          let assistantPlaceholderText = "";
+	          let lastAssistantPlaceholderFlushAt = 0;
+	          let assistantPlaceholderFlushInFlight = false;
+	          let assistantPlaceholderFlushQueued = false;
+
+	          const flushAssistantPlaceholder = () => {
+	            if (!assistantPlaceholderDbId) return;
+	            if (assistantPlaceholderFlushInFlight) {
+	              assistantPlaceholderFlushQueued = true;
+	              return;
+	            }
+	            assistantPlaceholderFlushInFlight = true;
+	            void MessageModel.updateTextPart(
+	              assistantPlaceholderDbId,
+	              0,
+	              assistantPlaceholderText,
+	            )
+	              .catch((error) => {
+	                logger.debug(
+	                  { error, conversationId },
+	                  "[Chat] Failed to flush assistant placeholder text",
+	                );
+	              })
+	              .finally(() => {
+	                assistantPlaceholderFlushInFlight = false;
+	                if (assistantPlaceholderFlushQueued) {
+	                  assistantPlaceholderFlushQueued = false;
+	                  flushAssistantPlaceholder();
+	                }
+	              });
+	          };
+
+	          const lastIncomingMessage = (messages as UIMessage[]).at(-1);
+	          if (lastIncomingMessage?.role === "user") {
+	            try {
+	              const placeholderMessage: UIMessage = {
+	                id: `streaming-assistant-${conversationId}`,
+	                role: "assistant",
+	                parts: [{ type: "text", text: "" }],
+	                metadata: {
+	                  createdAt: new Date().toISOString(),
+	                  streamingPlaceholder: true,
+	                },
+	              };
+	              const created = await MessageModel.create({
+	                conversationId,
+	                role: "assistant",
+	                content: placeholderMessage,
+	              });
+	              assistantPlaceholderDbId = created.id;
+	            } catch (error) {
+	              logger.debug(
+	                { error, conversationId },
+	                "[Chat] Failed to create assistant placeholder message",
+	              );
+	            }
+	          }
 
           // Create stream with token usage data support
           const response = createUIMessageStreamResponse({
@@ -512,13 +575,34 @@ const chatRoutes: FastifyPluginAsyncZod = async (fastify) => {
 
                 // Emit data-tool-ui-start synchronously in onChunk so it
                 // arrives right after tool-input-start, before any deltas.
-                const streamTextOnChunk: NonNullable<
-                  Parameters<typeof streamText>[0]["onChunk"]
-                > = ({ chunk }) => {
-                  if (chunk.type === "tool-input-start" && chunk.toolName) {
-                    const prefetched = prefetchedUiResources.get(
-                      chunk.toolName,
-                    );
+	                const streamTextOnChunk: NonNullable<
+	                  Parameters<typeof streamText>[0]["onChunk"]
+	                > = ({ chunk }) => {
+	                  // Persist assistant streaming text in the DB (throttled) so hard reloads
+	                  // can render the in-progress assistant response.
+	                  if (
+	                    assistantPlaceholderDbId &&
+	                    typeof chunk === "object" &&
+	                    chunk !== null &&
+	                    "type" in chunk &&
+	                    // biome-ignore lint/suspicious/noExplicitAny: chunk is a union from ai SDK
+	                    (chunk as any).type === "text-delta" &&
+	                    // biome-ignore lint/suspicious/noExplicitAny: chunk is a union from ai SDK
+	                    typeof (chunk as any).textDelta === "string"
+	                  ) {
+	                    // biome-ignore lint/suspicious/noExplicitAny: chunk is a union from ai SDK
+	                    assistantPlaceholderText += (chunk as any).textDelta as string;
+	                    const now = Date.now();
+	                    if (now - lastAssistantPlaceholderFlushAt >= 750) {
+	                      lastAssistantPlaceholderFlushAt = now;
+	                      flushAssistantPlaceholder();
+	                    }
+	                  }
+
+	                  if (chunk.type === "tool-input-start" && chunk.toolName) {
+	                    const prefetched = prefetchedUiResources.get(
+	                      chunk.toolName,
+	                    );
                     if (prefetched) {
                       writer.write({
                         type: "data-tool-ui-start",
@@ -777,14 +861,41 @@ const chatRoutes: FastifyPluginAsyncZod = async (fastify) => {
 
                       return serializedChatError;
                     },
-                    onFinish: async ({ messages: finalMessages }) => {
-                      removeAbortListeners();
+	                    onFinish: async ({ messages: finalMessages }) => {
+	                      removeAbortListeners();
 
-                      // Only persist if not already persisted by onError
-                      if (!messagesPersisted && conversationId) {
-                        try {
-                          await persistNewMessages(
-                            conversationId,
+	                      // Flush any buffered streaming text before final persistence.
+	                      flushAssistantPlaceholder();
+
+	                      // Replace the placeholder content with the final assistant message
+	                      // so the persisted record carries the real AI SDK message id.
+	                      if (assistantPlaceholderDbId) {
+	                        const finalAssistant = [...finalMessages]
+	                          .reverse()
+	                          .find((msg) => (msg as UIMessage).role === "assistant") as
+	                          | UIMessage
+	                          | undefined;
+
+	                        if (finalAssistant) {
+	                          try {
+	                            await MessageModel.updateContent(
+	                              assistantPlaceholderDbId,
+	                              finalAssistant,
+	                            );
+	                          } catch (error) {
+	                            logger.debug(
+	                              { error, conversationId },
+	                              "[Chat] Failed to update assistant placeholder content on finish",
+	                            );
+	                          }
+	                        }
+	                      }
+
+	                      // Only persist if not already persisted by onError
+	                      if (!messagesPersisted && conversationId) {
+	                        try {
+	                          await persistNewMessages(
+	                            conversationId,
                             finalMessages,
                             "onFinish",
                           );
